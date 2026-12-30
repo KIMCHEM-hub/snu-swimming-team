@@ -1,32 +1,4 @@
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { SUPABASE_ANON_KEY, SUPABASE_URL } from "./supabase-config.js";
 import { initLang, applyStaticTranslations, t, pick } from "./i18n.js";
-
-// Safety net: Supabase invite/password-recovery links should always land on members.html
-// (the Worker now sends redirect_to explicitly for invites, and resetPasswordForEmail()
-// already does for resets). If the dashboard Site URL ever falls back to this page instead
-// — misconfiguration, a future change, anything — this page has no onAuthStateChange
-// handler or invite/recovery UI to consume the token, so it would silently go unused. Catch
-// it before anything else runs (before the section router below reads the same hash for an
-// unrelated purpose) and hand it straight to members.html with the token intact.
-(function redirectAuthCallbackToMembersPage() {
-  const url = new URL(window.location.href);
-  const hashParams = new URLSearchParams(url.hash.slice(1));
-  const type = url.searchParams.get("type") || hashParams.get("type");
-  if (type === "invite" || type === "recovery") {
-    window.location.replace(`./members.html${url.search}${url.hash}`);
-  }
-})();
-
-const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
-const ATTENDANCE_API_URL = "https://script.google.com/macros/s/AKfycbznYRJgGVDOu26PaKASWZymrrxzGGoDsteXfPGOWTDWU2CAoYS0_4ioF-j8pW9OI6XC/exec";
-const ATTENDANCE_CACHE_TTL_MS = 15 * 60 * 1000;
-const ATTENDANCE_STORAGE_PREFIX = "snu-swimming:attendance:";
-const ATTENDANCE_MONTHS = new Set(["9월", "10월", "11월", "12월", "2학기"]);
-let activeAttendanceMonth = "9월";
-let attendanceRequestId = 0;
-const attendanceCache = new Map();
-const attendanceInFlight = new Map();
 
 // ---- RE-RENDER TEARDOWN REGISTRY ----
 // renderAll() (see CONTENT LOADING below) re-runs on every language switch — cheap since
@@ -43,7 +15,7 @@ function runTeardowns() {
 const header = document.querySelector("[data-header]");
 const toggle = document.querySelector(".menu-toggle");
 const menu = document.querySelector("#primary-menu");
-const sectionIds = ["about", "team", "training", "schedule", "attendance", "records", "news", "notices", "gallery", "join"];
+const sectionIds = ["about", "team", "training", "schedule", "records", "news", "notices", "gallery", "join"];
 const contentSections = sectionIds.map((id) => document.getElementById(id));
 
 contentSections.forEach((section) => section.classList.add("content-section"));
@@ -54,10 +26,6 @@ toggle.addEventListener("click", () => setMenu(!menu.classList.contains("is-open
 // calls to showPage() (e.g. the initial page load a few lines down) never throw.
 let pauseNewsVideo = () => {};
 
-// Reassigned once initSessionModal() runs (see WEEKLY TRAINING SESSIONS below); a no-op
-// until then so an early click can never throw.
-let openSessionModal = () => {};
-
 function showPage(id) {
   const routeId = String(id || "").replace(/^\/+/, "");
   const isDetail = sectionIds.includes(routeId);
@@ -65,13 +33,12 @@ function showPage(id) {
   contentSections.forEach((section) => section.classList.toggle("is-current", section.id === routeId));
   window.scrollTo({ top: 0, left: 0, behavior: "auto" });
   pauseNewsVideo();
-  if (routeId === "attendance") loadAttendance(activeAttendanceMonth);
 }
 
 document.querySelectorAll('a[href^="#"]').forEach((link) => link.addEventListener("click", (event) => {
   const id = link.getAttribute("href").slice(1).replace(/^\/+/, "");
   if (!sectionIds.includes(id) && id !== "top") return;
-  event.preventDefault(); setMenu(false); window.history.pushState(null, "", id === "attendance" ? "#/attendance" : `#${id}`); showPage(id);
+  event.preventDefault(); setMenu(false); window.history.pushState(null, "", `#${id}`); showPage(id);
 }));
 window.addEventListener("popstate", () => showPage(window.location.hash.slice(1)));
 document.addEventListener("keydown", (event) => { if (event.key === "Escape") setMenu(false); });
@@ -551,312 +518,6 @@ function renderTraining(schedule, dryland) {
   if (notes[2]) notes[2].innerHTML = `<b>DRYLAND</b><p><strong>${drylandHeadline}</strong><br><small>${drylandCaption}</small></p>`;
 }
 
-// ---- WEEKLY TRAINING SESSIONS ----
-// Sits between the day-schedule table and the GROUPS/STRUCTURE/DRYLAND notes.
-// Sourced entirely from Supabase training_sessions; if two rows share the same day
-// (e.g. coach forgot to remove last week's), the most recent date wins. If there are no
-// sessions at all, the entire block stays hidden — no empty grid between the tables.
-const WEEKLY_TRAINING_DAYS = ["화", "목"];
-function latestWeeklyTrainingByDay(sessions) {
-  const latestByDay = {};
-  sessions.forEach((s) => {
-    if (!latestByDay[s.day] || String(s.date) >= String(latestByDay[s.day].date)) latestByDay[s.day] = s;
-  });
-  return latestByDay;
-}
-// Cards show only a summary (day/date, total distance, theme if present) — the full
-// WARM-UP/MAIN SET/EVENTS/COOL-DOWN text and any structured set breakdown live in the
-// shared session modal (see initSessionModal below), opened on click.
-function appendWeeklyTrainingCards(container, sessions) {
-  const latestByDay = latestWeeklyTrainingByDay(sessions);
-  WEEKLY_TRAINING_DAYS.forEach((day) => {
-    const session = latestByDay[day];
-    const dayLabel = t(`weekly.day.${day}`);
-    const article = document.createElement("article");
-    article.className = `weekly-session${session ? "" : " weekly-session--empty"}`;
-    const dayEl = document.createElement("p");
-    dayEl.className = "weekly-session-day";
-    dayEl.textContent = dayLabel;
-    article.append(dayEl);
-    if (!session) {
-      const emptyEl = document.createElement("p");
-      emptyEl.className = "weekly-session-empty";
-      emptyEl.textContent = t("weekly.pending");
-      article.append(emptyEl);
-      container.append(article);
-      return;
-    }
-    const head = document.createElement("div");
-    head.className = "weekly-session-head";
-    head.append(dayEl);
-    const date = document.createElement("time");
-    date.className = "weekly-session-date";
-    date.textContent = session.date || "";
-    head.append(date);
-    article.append(head);
-    const distance = document.createElement("p");
-    distance.className = "weekly-session-distance";
-    distance.textContent = session.totalDistance ? `${Number(session.totalDistance).toLocaleString()}m` : "";
-    article.append(distance);
-    if (session.theme) {
-      const theme = document.createElement("p");
-      theme.className = "weekly-session-theme";
-      theme.textContent = session.theme;
-      article.append(theme);
-    }
-    const trigger = document.createElement("button");
-    trigger.type = "button";
-    trigger.className = "weekly-session-trigger";
-    trigger.setAttribute("aria-label", t("weekly.viewTraining", { day: dayLabel }));
-    trigger.append(article);
-    trigger.addEventListener("click", () => openSessionModal(session, trigger));
-    container.append(trigger);
-  });
-}
-function renderWeeklyTraining(sessions) {
-  const container = document.querySelector("[data-weekly-training]");
-  if (!container) return;
-  if (!sessions.length) {
-    container.hidden = true;
-    container.innerHTML = "";
-    return;
-  }
-  const title = document.createElement("p");
-  title.className = "weekly-training-title";
-  title.textContent = "THIS WEEK'S SESSIONS";
-  const grid = document.createElement("div");
-  grid.className = "weekly-training-grid";
-  appendWeeklyTrainingCards(grid, sessions);
-  container.replaceChildren(title, grid);
-  container.hidden = false;
-}
-function renderHomeWeeklyTraining(sessions) {
-  const container = document.querySelector("[data-home-weekly-training]");
-  if (!container) return;
-  const shell = document.createElement("div");
-  shell.className = "shell";
-  const title = document.createElement("a");
-  title.className = "weekly-training-title home-weekly-training-title";
-  title.href = "#training";
-  title.textContent = "THIS WEEK'S SESSIONS";
-  const grid = document.createElement("div");
-  grid.className = "weekly-training-grid";
-  appendWeeklyTrainingCards(grid, sessions);
-  shell.append(title, grid);
-  container.replaceChildren(shell);
-}
-
-const STROKE_KEYS = ["freestyle", "backstroke", "butterfly", "breaststroke", "drill"];
-function strokeLabel(value) {
-  return STROKE_KEYS.includes(value) ? t(`training.stroke.${value}`) : value;
-}
-
-const SESSION_DETAIL_CATEGORIES = ["warmup", "mainset", "events", "cooldown"];
-const SESSION_MODAL_CATEGORY_LABELS = { warmup: "WARM-UP", mainset: "MAIN SET", events: "EVENTS", cooldown: "COOL-DOWN" };
-
-// Shared by both the home "THIS WEEK'S SESSIONS" cards and the TRAINING section cards
-// (see appendWeeklyTrainingCards above). Each of WARM-UP/MAIN SET/EVENTS/COOL-DOWN is its
-// own section: the short theme text comes straight from the session object already in
-// hand, but the structured stroke/distance/content/sets/pace breakdown only exists for
-// coach-managed sessions (which carry an `id`) and is fetched from Supabase once when the
-// modal opens (single query, split by category client-side), matching the read-anyone RLS
-// policy on training_session_details. A section only becomes expandable when it actually
-// has rows — theme-only sections render as a static line, matching the pre-breakdown look.
-function initSessionModal() {
-  const modal = document.querySelector("[data-session-modal]");
-  const panel = modal && modal.querySelector("[data-session-modal-panel]");
-  if (!modal || !panel) return;
-
-  const closeBtn = modal.querySelector("[data-session-modal-close]");
-  const titleEl = modal.querySelector("[data-session-modal-title]");
-  const metaEl = modal.querySelector("[data-session-modal-meta]");
-  const sectionsEl = modal.querySelector("[data-session-modal-sections]");
-  const FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
-  // See initHomeNewsCarousel's ac comment — same purpose here.
-  const ac = new AbortController();
-  let lastFocused = null;
-  let openToken = 0;
-
-  function getFocusable() {
-    return Array.from(panel.querySelectorAll(FOCUSABLE_SELECTOR)).filter((el) => el.offsetParent !== null);
-  }
-
-  function handleKeydown(event) {
-    if (event.key === "Escape") { event.preventDefault(); closeModal(); return; }
-    if (event.key !== "Tab") return;
-    const focusable = getFocusable();
-    if (!focusable.length) { event.preventDefault(); panel.focus(); return; }
-    const first = focusable[0];
-    const last = focusable[focusable.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault(); last.focus();
-    } else if (!event.shiftKey && (document.activeElement === last || !panel.contains(document.activeElement))) {
-      event.preventDefault(); first.focus();
-    }
-  }
-
-  function buildDetailTable(rows) {
-    const table = document.createElement("table");
-    table.className = "session-modal-sets-table";
-    const thead = document.createElement("thead");
-    const headRow = document.createElement("tr");
-    [
-      t("training.sessionModal.distanceColumn"),
-      t("training.sessionModal.strokeColumn"),
-      t("training.sessionModal.contentColumn"),
-      t("training.sessionModal.setsColumn"),
-      t("training.sessionModal.paceColumn")
-    ].forEach((label) => {
-      const th = document.createElement("th");
-      th.textContent = label;
-      headRow.append(th);
-    });
-    thead.append(headRow);
-    const tbody = document.createElement("tbody");
-    rows.forEach((row) => {
-      const tr = document.createElement("tr");
-      const distanceTd = document.createElement("td");
-      distanceTd.textContent = row.distance ? `${Number(row.distance).toLocaleString()}m` : "—";
-      const strokeTd = document.createElement("td");
-      strokeTd.textContent = strokeLabel(row.stroke);
-      const contentTd = document.createElement("td");
-      contentTd.textContent = row.content || "—";
-      const setsTd = document.createElement("td");
-      setsTd.textContent = row.sets ?? "—";
-      const paceTd = document.createElement("td");
-      paceTd.textContent = row.pace || "—";
-      tr.append(distanceTd, strokeTd, contentTd, setsTd, paceTd);
-      tbody.append(tr);
-    });
-    table.append(thead, tbody);
-    return table;
-  }
-
-  function renderSections(session, detailsByCategory) {
-    sectionsEl.replaceChildren();
-    SESSION_DETAIL_CATEGORIES.forEach((category) => {
-      const theme = pick(session.details || {}, category);
-      const rows = detailsByCategory[category] || [];
-      if (!theme && !rows.length) return;
-
-      const section = document.createElement("div");
-      section.className = "session-modal-section";
-
-      if (rows.length) {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "session-modal-section-toggle";
-        button.setAttribute("aria-expanded", "false");
-
-        const labelEl = document.createElement("span");
-        labelEl.className = "session-modal-section-label";
-        labelEl.textContent = SESSION_MODAL_CATEGORY_LABELS[category];
-        const themeEl = document.createElement("span");
-        themeEl.className = "session-modal-section-theme";
-        themeEl.textContent = theme || "";
-        const hint = document.createElement("span");
-        hint.className = "session-modal-section-hint";
-        hint.setAttribute("aria-hidden", "true");
-        const hintText = document.createElement("span");
-        hintText.className = "session-modal-section-hint-text";
-        hintText.textContent = t("training.sessionModal.tapHint");
-        const chevron = document.createElement("span");
-        chevron.className = "session-modal-section-chevron";
-        chevron.textContent = "▾";
-        hint.append(hintText, chevron);
-        button.append(labelEl, themeEl, hint);
-
-        const detailPanel = document.createElement("div");
-        detailPanel.className = "session-modal-section-panel";
-        detailPanel.hidden = true;
-        detailPanel.append(buildDetailTable(rows));
-
-        button.addEventListener("click", () => {
-          const expanded = button.getAttribute("aria-expanded") === "true";
-          button.setAttribute("aria-expanded", String(!expanded));
-          detailPanel.hidden = expanded;
-        });
-
-        section.append(button, detailPanel);
-      } else {
-        const staticRow = document.createElement("div");
-        staticRow.className = "session-modal-section-static";
-        const labelEl = document.createElement("span");
-        labelEl.className = "session-modal-section-label";
-        labelEl.textContent = SESSION_MODAL_CATEGORY_LABELS[category];
-        const themeEl = document.createElement("span");
-        themeEl.className = "session-modal-section-theme";
-        themeEl.textContent = theme;
-        staticRow.append(labelEl, themeEl);
-        section.append(staticRow);
-      }
-
-      sectionsEl.append(section);
-    });
-  }
-
-  async function loadSections(session, token) {
-    if (!session.id) {
-      renderSections(session, {});
-      return;
-    }
-    sectionsEl.replaceChildren();
-    const status = document.createElement("p");
-    status.className = "session-modal-sections-status";
-    status.textContent = t("training.sessionModal.setsLoading");
-    sectionsEl.append(status);
-    const { data, error } = await supabase
-      .from("training_session_details")
-      .select("category, stroke, distance, content, sets, pace")
-      .eq("session_id", session.id)
-      .order("sort_order", { ascending: true });
-    if (token !== openToken) return; // modal closed or reopened for a different session meanwhile
-    const detailsByCategory = error || !data ? {} : data.reduce((map, row) => {
-      (map[row.category] || (map[row.category] = [])).push(row);
-      return map;
-    }, {});
-    renderSections(session, detailsByCategory);
-  }
-
-  function openModal(session, trigger) {
-    lastFocused = trigger || document.activeElement;
-    openToken += 1;
-    const token = openToken;
-
-    const dayLabel = t(`weekly.day.${session.day}`) || session.day || "";
-    titleEl.textContent = `${dayLabel} · ${session.date || ""}`;
-    const metaParts = [];
-    if (session.totalDistance) metaParts.push(`${Number(session.totalDistance).toLocaleString()}m`);
-    if (session.theme) metaParts.push(session.theme);
-    metaEl.textContent = metaParts.join(" · ");
-    metaEl.hidden = !metaParts.length;
-
-    loadSections(session, token);
-
-    modal.classList.add("is-open");
-    modal.setAttribute("aria-hidden", "false");
-    document.body.classList.add("session-modal-open");
-    document.addEventListener("keydown", handleKeydown, { signal: ac.signal });
-    panel.focus();
-  }
-
-  function closeModal() {
-    if (!modal.classList.contains("is-open")) return;
-    modal.classList.remove("is-open");
-    modal.setAttribute("aria-hidden", "true");
-    document.body.classList.remove("session-modal-open");
-    document.removeEventListener("keydown", handleKeydown);
-    if (lastFocused && document.contains(lastFocused)) lastFocused.focus();
-    lastFocused = null;
-  }
-
-  if (closeBtn) closeBtn.addEventListener("click", closeModal, { signal: ac.signal });
-  modal.addEventListener("click", (event) => { if (event.target === modal) closeModal(); }, { signal: ac.signal });
-
-  openSessionModal = openModal;
-  teardowns.push(() => { closeModal(); ac.abort(); openSessionModal = () => {}; });
-}
-
 const infoItems = document.querySelectorAll(".info-grid article");
 if (infoItems[1]) infoItems[1].innerHTML = '<p class="eyebrow">LATEST RESULT</p><strong>2026년 전국생활체육대축전 서울시 대표 선발전 수영대회</strong><span>FREESTYLE · 1ST / BUTTERFLY · 2ND</span><a href="#records">VIEW RESULTS <b>↗</b></a>';
 const featuredAchievement = document.querySelector(".highlight-record");
@@ -887,150 +548,6 @@ function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
 }
 
-// ---- ATTENDANCE ----
-// The Google Apps Script response is treated as untrusted input. Every dynamic value is
-// escaped at the rendering boundary, including values that are usually numeric.
-function formatRate(value) {
-  const rate = Number(value);
-  if (!Number.isFinite(rate)) return escapeHtml(value);
-  return `${Math.round(rate * 10000) / 100}%`;
-}
-
-function attendanceRewardLabel(value) {
-  const rate = Number(value);
-  if (!Number.isFinite(rate) || rate < 0.8) return "—";
-  if (rate < 1) return "80% 달성";
-  if (rate < 1.2) return "100% 달성";
-  return "120% 달성";
-}
-
-function attendanceTop5Html(entries) {
-  if (!entries.length) return '<p class="attendance-empty">표시할 출석 기록이 없습니다.</p>';
-  const rows = entries.map((entry, index) => {
-    const rank = escapeHtml(entry.rank ?? index + 1);
-    const name = escapeHtml(entry.name);
-    const score = escapeHtml(entry.score);
-    const rate = formatRate(entry.rate);
-    const reward = attendanceRewardLabel(entry.rate);
-    const firstPlace = String(entry.rank ?? index + 1) === "1";
-    return `<tr class="${firstPlace ? "attendance-rank-one" : ""}"><td>${rank}위</td><td>${name}</td><td>${score}</td><td>${rate}</td><td>${reward}</td></tr>`;
-  }).join("");
-  return `<div class="table-wrap attendance-top5"><table><thead><tr><th scope="col">순위</th><th scope="col">이름</th><th scope="col">점수</th><th scope="col">출석률</th><th scope="col">등급/보상</th></tr></thead><tbody>${rows}</tbody></table></div>`;
-}
-
-function attendanceTiersHtml(tiers) {
-  const groups = [["80", "80% 달성"], ["100", "100% 달성"], ["120", "120% 달성"]];
-  const cards = groups.map(([key, label]) => {
-    const people = Array.isArray(tiers?.[key]) ? tiers[key] : [];
-    const names = people.length
-      ? people.map((person) => `<span class="attendance-tier-name">${escapeHtml(person.name)} <span class="attendance-tier-rate">${formatRate(person.rate)}</span></span>`).join(" · ")
-      : "달성자가 없습니다.";
-    return `<article class="attendance-tier"><h3>${label}</h3><p>${names}</p></article>`;
-  }).join("");
-  return `<h3 class="attendance-group-heading">기준 달성자</h3><div class="attendance-tier-grid">${cards}</div>`;
-}
-
-function attendanceWarningsHtml(warnings) {
-  if (!warnings.length) return '<p class="attendance-empty">경고 대상자가 없습니다.</p>';
-  const entries = warnings.map((person) => `<li><span>${escapeHtml(person.name)}</span><span>${escapeHtml(person.score)}점 · ${formatRate(person.rate)}</span></li>`).join("");
-  return `<ul class="attendance-warning-list">${entries}</ul>`;
-}
-
-function renderAttendance(data, month) {
-  const app = document.querySelector("[data-attendance-app]");
-  if (!app) return;
-  const top5 = Array.isArray(data?.top5) ? data.top5 : [];
-  const warnings = Array.isArray(data?.warnings) ? data.warnings : [];
-  const tiers = month === "2학기" ? "" : attendanceTiersHtml(data?.tiers);
-  app.innerHTML = `<h3 class="attendance-group-heading">TOP 5</h3>${attendanceTop5Html(top5)}${tiers}<h3 class="attendance-group-heading">경고자</h3>${attendanceWarningsHtml(warnings)}`;
-}
-
-function attendanceStorageKey(month) {
-  return `${ATTENDANCE_STORAGE_PREFIX}${month}`;
-}
-
-function readStoredAttendance(month) {
-  try {
-    const cached = JSON.parse(window.localStorage.getItem(attendanceStorageKey(month)) || "null");
-    if (!cached || typeof cached !== "object" || !cached.data || typeof cached.data !== "object" || !Number.isFinite(cached.expiresAt) || cached.expiresAt <= Date.now()) {
-      if (cached) window.localStorage.removeItem(attendanceStorageKey(month));
-      return null;
-    }
-    return cached.data;
-  } catch (error) {
-    // Storage can be blocked, full, or contain malformed JSON. A network request remains a safe fallback.
-    return null;
-  }
-}
-
-function storeAttendance(month, data) {
-  try {
-    window.localStorage.setItem(attendanceStorageKey(month), JSON.stringify({
-      expiresAt: Date.now() + ATTENDANCE_CACHE_TTL_MS,
-      data,
-    }));
-  } catch (error) {
-    // Quota/privacy-mode errors must not prevent rendering the freshly fetched response.
-  }
-}
-
-function fetchAttendance(month) {
-  if (attendanceInFlight.has(month)) return attendanceInFlight.get(month);
-  const request = (async () => {
-    const url = new URL(ATTENDANCE_API_URL);
-    url.searchParams.set("month", month);
-    const response = await fetch(url, { headers: { Accept: "application/json" } });
-    if (!response.ok) throw new Error(`Attendance request failed: ${response.status}`);
-    const data = await response.json();
-    if (!data || typeof data !== "object") throw new Error("Invalid attendance response");
-    attendanceCache.set(month, data);
-    storeAttendance(month, data);
-    return data;
-  })();
-  attendanceInFlight.set(month, request);
-  request.then(
-    () => attendanceInFlight.delete(month),
-    () => attendanceInFlight.delete(month),
-  );
-  return request;
-}
-
-async function loadAttendance(month) {
-  const app = document.querySelector("[data-attendance-app]");
-  if (!app || !ATTENDANCE_MONTHS.has(month)) return;
-  const requestId = ++attendanceRequestId;
-  if (attendanceCache.has(month)) {
-    renderAttendance(attendanceCache.get(month), month);
-    return;
-  }
-  const stored = readStoredAttendance(month);
-  if (stored) {
-    attendanceCache.set(month, stored);
-    renderAttendance(stored, month);
-    return;
-  }
-  app.innerHTML = '<p class="attendance-state">출석 현황을 불러오는 중입니다.</p>';
-  try {
-    const data = await fetchAttendance(month);
-    if (requestId === attendanceRequestId && activeAttendanceMonth === month) renderAttendance(data, month);
-  } catch (error) {
-    if (requestId === attendanceRequestId && activeAttendanceMonth === month) {
-      app.innerHTML = '<p class="attendance-state error">출석 데이터를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.</p>';
-    }
-  }
-}
-
-document.querySelectorAll("[data-attendance-month]").forEach((button) => {
-  button.addEventListener("click", () => {
-    activeAttendanceMonth = button.dataset.attendanceMonth;
-    document.querySelectorAll("[data-attendance-month]").forEach((item) => {
-      const isActive = item === button;
-      item.classList.toggle("is-active", isActive);
-      item.setAttribute("aria-selected", String(isActive));
-    });
-    loadAttendance(activeAttendanceMonth);
-  });
-});
 function emptyTeamStateHtml(label, note) {
   return `<div class="member-directory"><p>${label}</p><p>${escapeHtml(note) || t("team.membersNoteFallback")}</p></div>`;
 }
@@ -1655,75 +1172,6 @@ async function fetchJson(path, fallback) {
   }
 }
 
-async function fetchTrainingSessions() {
-  const { data, error } = await supabase
-    .from("training_sessions")
-    .select("id, date, day, total_distance, theme, warmup, mainset, events, cooldown")
-    .order("date", { ascending: true });
-  if (error) {
-    console.warn("훈련 세션을 불러오지 못했습니다:", error.message);
-    return [];
-  }
-  return (data || []).map((session) => ({
-    id: session.id,
-    date: session.date,
-    day: session.day,
-    totalDistance: session.total_distance,
-    theme: session.theme || "",
-    details: {
-      warmup: session.warmup || "",
-      mainset: session.mainset || "",
-      events: session.events || "",
-      cooldown: session.cooldown || ""
-    }
-  }));
-}
-
-function localDateKey() {
-  const now = new Date();
-  const month = String(now.getMonth() + 1).padStart(2, "0");
-  const day = String(now.getDate()).padStart(2, "0");
-  return `${now.getFullYear()}-${month}-${day}`;
-}
-
-function renderActivePopups(popups, teamMembers) {
-  const visible = popups.filter((popup) => !localStorage.getItem(`popup_dismissed_${popup.id}_${localDateKey()}`));
-  if (!visible.length) return;
-  let index = 0;
-  const host = document.createElement("div");
-  host.className = "site-popup";
-  host.setAttribute("role", "dialog");
-  host.setAttribute("aria-modal", "true");
-  const showNext = () => {
-    const popup = visible[index++];
-    if (!popup) { host.remove(); return; }
-    const panel = document.createElement("section"); panel.className = "site-popup-panel";
-    const close = document.createElement("button"); close.className = "site-popup-close"; close.type = "button"; close.textContent = "×"; close.setAttribute("aria-label", t("common.close"));
-    const title = document.createElement("h2"); const body = document.createElement("p");
-    let imageUrl = popup.image_url;
-    if (popup.type === "attendance_winner") {
-      title.textContent = popup.member_name || "—";
-      const member = teamMembers.find((item) => item.name === popup.member_name);
-      imageUrl = member?.photo ? assetPath(member.photo) : "./assets/images/university-logo.png";
-    } else title.textContent = popup.title;
-    body.textContent = popup.body;
-    panel.append(close);
-    if (imageUrl) { const image = document.createElement("img"); image.src = imageUrl; image.alt = title.textContent; panel.append(image); }
-    panel.append(title, body);
-    const actions = document.createElement("div"); actions.className = "site-popup-actions";
-    const dismiss = document.createElement("button"); dismiss.type = "button"; dismiss.textContent = "오늘 하루 안 보기";
-    const next = () => { panel.remove(); showNext(); };
-    close.addEventListener("click", next); dismiss.addEventListener("click", () => { localStorage.setItem(`popup_dismissed_${popup.id}_${localDateKey()}`, "1"); next(); });
-    actions.append(dismiss); panel.append(actions); host.replaceChildren(panel);
-  };
-  document.body.append(host); showNext();
-}
-
-async function loadActivePopups(teamMembers) {
-  const { data, error } = await supabase.rpc("active_popups");
-  if (!error) renderActivePopups(data || [], teamMembers || []);
-}
-
 // contentCache holds the last successful fetch so a language switch can re-render from
 // it directly — every content/*.json file already carries both languages (sibling
 // `<field>En` keys), so switching never needs a second round-trip to the server.
@@ -1731,26 +1179,24 @@ let contentCache = null;
 let contentLoadPromise = null;
 
 async function loadContent() {
-  const [schedule, records, relays, gallery, news, notices, trainingSessions, team, training, leadership, legacy] = await Promise.all([
+  const [schedule, records, relays, gallery, news, notices, team, training, leadership, legacy] = await Promise.all([
     fetchJson("./content/schedule.json", { events: [] }),
     fetchJson("./content/records.json", { entries: [] }),
     fetchJson("./content/relays.json", { entries: [] }),
     fetchJson("./content/gallery.json", { photos: [] }),
     fetchJson("./content/news.json", { items: [] }),
     fetchJson("./content/notices.json", { items: [] }),
-    fetchTrainingSessions(),
     fetchJson("./content/team.json", { membersNote: "", members: [] }),
     fetchJson("./content/training.json", { schedule: [], dryland: {} }),
     fetchJson("./content/leadership.json", { members: [] }),
     fetchJson("./content/legacy.json", { entries: [] })
   ]);
-  contentCache = { schedule, records, relays, gallery, news, notices, trainingSessions, team, training, leadership, legacy };
-  loadActivePopups(team.members || []);
+  contentCache = { schedule, records, relays, gallery, news, notices, team, training, leadership, legacy };
 }
 
 function renderAll() {
   if (!contentCache) return;
-  const { schedule, records, relays, gallery, news, notices, trainingSessions, team, training, leadership, legacy } = contentCache;
+  const { schedule, records, relays, gallery, news, notices, team, training, leadership, legacy } = contentCache;
 
   runTeardowns();
 
@@ -1760,8 +1206,6 @@ function renderAll() {
   renderHomeNewsCarousel(news.items || []);
   renderNewsSection(news.items || []);
   renderNotices(notices.items || []);
-  renderWeeklyTraining(trainingSessions || []);
-  renderHomeWeeklyTraining(trainingSessions || []);
   renderTeam(team, leadership.members || [], team.members || [], legacy.entries || []);
   renderTraining(training.schedule || [], training.dryland || {});
 
@@ -1769,7 +1213,6 @@ function renderAll() {
   initNewsCarousel();
   initNewsModal();
   initNoticeModal();
-  initSessionModal();
 
   setupRevealObservers();
 }
